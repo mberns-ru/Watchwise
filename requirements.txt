@@ -1,4 +1,4 @@
-streamlit>=1.32.0
+streamlit==1.57.0  # pinned: newer releases hang on older iPhones; was the live version until Nov 2026
 google-genai>=1.0.0
 requests>=2.31.0
 pandas>=2.0.0
