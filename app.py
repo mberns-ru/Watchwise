@@ -685,10 +685,13 @@ def extract_synopsis(body: str) -> str:
     return ""
 
 
-def _parse_watched_from_taste_profile() -> set[str]:
-    """Parse the ALREADY SEEN block from taste_profile as a fallback
-    when parsed_data is not available (i.e. profile loaded from DB)."""
-    tp = st.session_state.taste_profile or ""
+def _parse_watched_from_taste_profile(tp: str | None = None) -> set[str]:
+    """Parse the ALREADY SEEN block from a taste profile (the user's own by
+    default) as a fallback when parsed_data is not available (i.e. profile
+    loaded from DB)."""
+    if tp is None:
+        tp = st.session_state.taste_profile
+    tp = tp or ""
     marker = "=== ALREADY SEEN"
     idx = tp.find(marker)
     if idx == -1:
@@ -697,8 +700,10 @@ def _parse_watched_from_taste_profile() -> set[str]:
     if len(lines) < 2:
         return set()
     watched: set[str] = set()
-    for entry in lines[1].strip().split(","):
-        title = re.sub(r'\s*\(\d{4}\)\s*$', '', entry.strip()).strip().lower()
+    # Entries look like "Title (Year)"; split only on the comma AFTER "(Year)"
+    # so titles that contain commas ("Crouching Tiger, Hidden Dragon") survive.
+    for entry in re.split(r'(?<=\(\d{4}\)),\s*|(?<=\(\)),\s*', lines[1].strip()):
+        title = re.sub(r'\s*\(\d{0,4}\)\s*$', '', entry.strip()).strip().lower()
         if title:
             watched.add(title)
     return watched
@@ -1099,10 +1104,16 @@ if shared_slug:
             if sq.strip():
                 sloader.markdown(loader_html(), unsafe_allow_html=True)
                 try:
+                    # Exclude what this profile's owner has seen, plus what
+                    # the viewer has seen in Watch Together mode.
+                    shared_watched = _parse_watched_from_taste_profile(fp.get("taste_profile") or "")
+                    if watch_together:
+                        shared_watched |= get_full_watched_set()
                     recs, _ = get_recommendations(
                         query=sq.strip(),
                         taste_profile=fp["taste_profile"],
                         imdb_summary=fp.get("imdb_summary"),
+                        watched_set=shared_watched or None,
                         friend_taste_profile=st.session_state.taste_profile if watch_together else None,
                         api_key=GEMINI_KEY,
                     )

@@ -6,6 +6,7 @@ Supports single-turn and multi-turn (conversation) mode.
 
 import os
 import re
+import unicodedata
 from google import genai
 from google.genai import types
 
@@ -227,22 +228,96 @@ def build_similar_users_block(candidates: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def normalize_title(title: str) -> str:
+    """Canonical form for comparing titles from Letterboxd against titles the
+    model writes. Folds accents, curly quotes, '&', punctuation and a leading
+    article, so "Amélie" == "Amelie" and "The Witch" == "Witch"."""
+    t = unicodedata.normalize("NFKD", title or "")
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    t = t.lower().replace("&", " and ")
+    t = re.sub(r"[‘’'`´]", "", t)          # don't split on apostrophes
+    t = re.sub(r"[^\w\s]", " ", t)          # other punctuation → space
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"^(the|a|an) ", "", t)
+    return t
+
+
+# A recommendation's title line: optional markdown before the number
+# ("**1.", "### 1.", "1)"), then the title, optionally bold/italic.
+_REC_LINE = re.compile(r"^[\s#*_>]*(\d{1,2})[\.\)]\s+(.+)$")
+
+
+def _title_from_line(line: str) -> str | None:
+    m = _REC_LINE.match(line.strip())
+    if not m:
+        return None
+    content = re.sub(r"[*_]", "", m.group(2))
+    content = re.split(r"\s[—–-]\s", content)[0].strip()
+    title   = re.sub(r"\s*\(\d{4}\)\s*$", "", content).strip()
+    return title or None
+
+
 def _extract_titles(text: str) -> list[str]:
     titles = []
     for line in text.splitlines():
-        stripped = line.strip()
-        if not (stripped and stripped[0].isdigit() and stripped[1:3] in (". ", ") ")):
-            continue
-        content = re.sub(r"^\d+[\.\)]\s*", "", stripped).replace("**", "")
-        content = re.split(r"\s[—–-]\s", content)[0].strip()
-        title   = re.sub(r"\s*\(\d{4}\)\s*$", "", content).strip().lower()
+        title = _title_from_line(line)
         if title:
-            titles.append(title)
+            titles.append(title.lower())
     return titles
 
 
+def _normalized_set(watched_set) -> set[str]:
+    return {normalize_title(t) for t in (watched_set or ())} - {""}
+
+
 def _find_seen(titles, watched_set):
-    return [t for t in titles if t in watched_set]
+    seen_norm = _normalized_set(watched_set)
+    return [t for t in titles if normalize_title(t) in seen_norm]
+
+
+def _drop_seen_recs(text: str, watched_set) -> tuple[str, list[str]]:
+    """Last line of defence: remove any recommendation the user has already
+    seen from the model's text and renumber the rest, keeping the taste note."""
+    seen_norm = _normalized_set(watched_set)
+    if not seen_norm:
+        return text, []
+
+    lines = text.strip().splitlines()
+    starts = [i for i, l in enumerate(lines) if _title_from_line(l)]
+    if not starts:
+        return text, []
+
+    head = lines[:starts[0]]
+    blocks = []
+    for n, s in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        blocks.append(lines[s:end])
+
+    # The taste note trails the last block; split it off so it survives.
+    tail = []
+    last = blocks[-1]
+    for i, l in enumerate(last):
+        if i and re.match(r"^\W*taste note", l, re.IGNORECASE):
+            tail, blocks[-1] = last[i:], last[:i]
+            break
+
+    kept, dropped = [], []
+    for b in blocks:
+        title = _title_from_line(b[0])
+        if normalize_title(title) in seen_norm:
+            dropped.append(title.lower())
+        else:
+            kept.append(b)
+
+    if not dropped:
+        return text, []
+
+    out = list(head)
+    for n, b in enumerate(kept, 1):
+        first = re.sub(r"\d{1,2}(?=[\.\)])", str(n), b[0], count=1)
+        out.extend([first] + b[1:])
+    out.extend(tail)
+    return "\n".join(out).strip(), dropped
 
 
 def _call_gemini(client, contents, system_instruction: str = SYSTEM_PROMPT) -> str:
@@ -353,5 +428,9 @@ def get_recommendations(
                 f"Previous response:\n{text}"
             )
         text = _call_gemini(client, full_prompt, system)
+
+    # ── Post-hoc filter: never show a seen film, even if retries ran out ─────
+    text, dropped = _drop_seen_recs(text, watched_set)
+    replaced.extend(dropped)
 
     return text, replaced
